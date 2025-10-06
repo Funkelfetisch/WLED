@@ -6,7 +6,8 @@ import sys
 import json
 from SCons.Script import Import, COMMAND_LINE_TARGETS
 
-Import("env")
+Import("env")  # SCons construction environment
+_scons_env = locals().get('env', {})
 
 print("Pre-build script started...")
 
@@ -26,7 +27,7 @@ def get_env_variables():
 
     # Extract PRODUCT_NAME from build_flags in platformio.ini
     product_name = "croptop"  # Default value
-    build_flags = env.get("BUILD_FLAGS", "")
+    build_flags = _scons_env.get("BUILD_FLAGS", "")
     if isinstance(build_flags, list):
         build_flags = " ".join(build_flags)
     match = re.search(r"-D\s*PRODUCT_NAME=([^\s]+)", build_flags)
@@ -150,7 +151,13 @@ def main():
         process_html_files(is_helio, svg_choice, html_folder)
         
         if pio_target != "buildfs":
-            result = subprocess.run(["pio", "run", "--target", "buildfs", "-e", env["PIOENV"]], shell=True)
+            # Use the current Python executable to invoke platformio module for better cross-shell reliability
+            pioenv = _scons_env.get("PIOENV", os.environ.get("PIOENV", ""))
+            cmd = [sys.executable, "-m", "platformio", "run", "--target", "buildfs"]
+            if pioenv:
+                cmd.extend(["-e", pioenv])
+            print("Running:", " ".join(cmd))
+            result = subprocess.run(cmd, shell=False)
             if result.returncode != 0:
                 print("pio run --target=buildfs failed!")
                 sys.exit(1)

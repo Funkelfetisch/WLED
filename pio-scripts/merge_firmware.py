@@ -1,8 +1,8 @@
 import os
 import subprocess
 import json
-from SCons.Script import Import
-Import("env")
+from SCons.Script import Import, COMMAND_LINE_TARGETS
+Import("env")  # provides 'env' and 'COMMAND_LINE_TARGETS'
 import re
 import time
 import sys
@@ -45,8 +45,9 @@ def merge_firmware_action(target, source, env):
     partitions = os.path.join(build_dir, "partitions.bin")
     userdata = os.path.join(build_dir, "littlefs.bin")
 
+    # Use python -m esptool for cross-platform reliability (esptool may not be on PATH in bash on Windows)
     cmd = [
-        "esptool",
+        sys.executable, "-m", "esptool",
         "--chip", "esp32-s3",
         "merge_bin",
         "-o", merged_bin,
@@ -62,6 +63,11 @@ def merge_firmware_action(target, source, env):
 
     print("Running merge_bin command:")
     print(" ".join(cmd))
+    # Verify all input artifacts exist before merging
+    for p in [bootloader, partitions, boot_app0, app_bin, userdata]:
+        if not os.path.isfile(p):
+            raise FileNotFoundError(f"Required binary missing for merge: {p}")
+
     subprocess.check_call(cmd)
 
     # Create a manifest file similar to the provided example.
