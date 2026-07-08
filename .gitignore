@@ -1,7 +1,10 @@
 .cache
+.helio-flash-tools/
 .clang-format
 .direnv
 .DS_Store
+__pycache__/
+nul
 .gitignore
 .idea
 .pio
@@ -28,4 +31,5 @@ compile_commands.json
 
 /wled00/data/previewOutput.js
 /data/
+/usermods/wireguard/
 gitserver.key

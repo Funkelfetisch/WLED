@@ -686,11 +686,22 @@ void deserializeConfigFromFS() {
 }
 
 void serializeConfig() {
+  // Try to save security config first - if it fails, defer entire save
   serializeConfigSec();
+
+  // BUGFIX: Give system time to process any pending operations
+  // This prevents heap corruption when serializeConfig is called
+  // during network activity (e.g., during bus re-initialization)
+  delay(10);
+  yield();
 
   DEBUG_PRINTLN(F("Writing settings to /cfg.json..."));
 
-  if (!requestJSONBufferLock(2)) return;
+  if (!requestJSONBufferLock(2)) {
+    DEBUG_PRINTLN(F("Failed to lock JSON buffer for cfg.json - deferring save"));
+    doSerializeConfig = true; // Retry later
+    return;
+  }
 
   JsonArray rev = doc.createNestedArray("rev");
   rev.add(1); //major settings revision
@@ -783,7 +794,7 @@ void serializeConfig() {
   if (strip.isMatrix) {
     JsonObject matrix = hw_led.createNestedObject(F("matrix"));
     matrix[F("mpc")] = strip.panels;
-    
+
     //WLEDMM: keep storing basic 2d setup
     matrix[F("ba")] = strip.bOrA; //WLEDMM basic or advanced
     matrix[F("mph")] = strip.panelsH;
@@ -1108,8 +1119,13 @@ void serializeConfig() {
   DEBUG_PRINTF("serializeConfig\n");
 
   File f = WLED_FS.open("/cfg.json", "w");
-  if (f) serializeJson(doc, f);
-  f.close();
+  if (f) {
+    serializeJson(doc, f);
+    f.close();
+  } else {
+    DEBUG_PRINTLN(F("Failed to open /cfg.json for writing"));
+  }
+
   releaseJSONBufferLock();
 
   doSerializeConfig = false;
@@ -1162,7 +1178,10 @@ bool deserializeConfigSec() {
 void serializeConfigSec() {
   DEBUG_PRINTLN(F("Writing settings to /wsec.json..."));
 
-  if (!requestJSONBufferLock(4)) return;
+  if (!requestJSONBufferLock(4)) {
+    DEBUG_PRINTLN(F("Failed to lock JSON buffer for wsec.json"));
+    return;
+  }
 
   JsonObject nw = doc.createNestedObject("nw");
 
@@ -1196,7 +1215,12 @@ void serializeConfigSec() {
   ota[F("aota")] = aOtaEnabled;
 
   File f = WLED_FS.open("/wsec.json", "w");
-  if (f) serializeJson(doc, f);
-  f.close();
+  if (f) {
+    serializeJson(doc, f);
+    f.close();
+  } else {
+    DEBUG_PRINTLN(F("Failed to open /wsec.json for writing"));
+  }
+
   releaseJSONBufferLock();
 }

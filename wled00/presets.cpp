@@ -35,16 +35,21 @@ bool presetsActionPending(void) {  // WLEDMM true if presetToApply, presetToSave
 }
 
 #ifdef USERMOD_NEBULITE
-#include <eloquent_esp32cam.h>            // Core library
+// Using ESP32's built-in JPEG encoder instead of camera library
+#ifdef ARDUINO_ARCH_ESP32
+#include "esp_camera.h"  // For pixformat_t enum only
+#endif
 
 unsigned long nebulitePresetRecordingLastRecord = 0;
-char nebuliteJsonBuffer[MAX_LEDS * 3 * NEBULITE_PRESET_RECORD_FRAMERATE * NEBULITE_PRESET_RECORD_DURATION * 4 / 3 + 4]; // Adjusted size for base64 encoding
+// Small buffer to hold just the filename (not the entire base64 encoded data!)
+char nebuliteJsonBuffer[64]; // Only needs to hold filename like "/rec-1.jpg?v=12345"
 
 // Global recording buffer for raw LED data (RGB888)
 static uint8_t* nebuliteFrameBuffer = nullptr;
 uint32_t pos = 0;
 
-// Callback that writes JPEG chunks directly to a file.
+// Lightweight JPEG encoder using ESP32's built-in encoder (no camera library needed)
+// Simple JPEG encoder callback for writing to file
 static size_t file_writer(void* arg, size_t index, const void* data, size_t len) {
     File* f = (File*) arg;
     if (len == 0) return 0;  // encoding finished
@@ -61,25 +66,27 @@ static bool generateJPEGFromNebuliteBuffer(uint16_t ledCount, uint16_t numFrames
         Serial.println(outFile);
         return false;
     }
-    
-    // Build a temporary camera_fb_t struct wrapping the pre-recorded data.
+
+    // Build a camera framebuffer structure for the JPEG encoder
     camera_fb_t fb;
     fb.width  = ledCount;
     fb.height = numFrames;
     fb.buf    = imageBuffer;
-    fb.len    = 0;               // to be set by encoder
-    fb.format = PIXFORMAT_RGB888; // Matches our recording
-    
+    fb.len    = ledCount * numFrames * 3; // RGB888 format
+    fb.format = PIXFORMAT_RGB888;
+
     uint8_t quality = 90;
+
+    // Use ESP32's built-in frame2jpg_cb function
     bool ok = frame2jpg_cb(&fb, quality, file_writer, (void*)&f);
     f.close();
-    
+
     if (!ok) {
         Serial.print(F("Could not encode JPEG to "));
         Serial.println(outFile);
         return false;
     }
-    
+
     f = WLED_FS.open(outFile, FILE_READ);
     if (f) {
         uint32_t dataSize = f.size();
@@ -113,7 +120,7 @@ static bool handleRecording() {
 
     // Capture one frame of LED data into nebuliteFrameBuffer.
     for (uint16_t i = 0; i < strip.getLengthTotal(); i++) {
-      uint32_t c = strip.getPixelColorRestored(i);
+      uint32_t c = strip.getPixelColor(i); // Use getPixelColor for full brightness (not getPixelColorRestored)
       // Assuming your LED color components are extracted as follows:
       uint8_t r = R(c);
       uint8_t g = G(c);
@@ -161,7 +168,7 @@ static bool handleRecording() {
       } else {
           strlcpy(nebuliteJsonBuffer, "JPEGFailed", sizeof(nebuliteJsonBuffer));
       }
-      
+
       nebulitePresetRecordingLastRecord = 0;
       pos = 0;
       delete[] nebuliteFrameBuffer;
@@ -438,8 +445,8 @@ void iteratePreset() {
   }
   Serial.println("Applying preset: " + name);
   applyPreset(presetIndex, CALL_MODE_BUTTON_PRESET);
-  stateChanged = true; 
-  colorUpdated(CALL_MODE_BUTTON); 
+  stateChanged = true;
+  colorUpdated(CALL_MODE_BUTTON);
 }
 void iteratePresetReverse() {
   String name = "";
@@ -448,6 +455,6 @@ void iteratePresetReverse() {
   }
   Serial.println("Applying preset: " + name);
   applyPreset(presetIndex, CALL_MODE_BUTTON_PRESET);
-  stateChanged = true; 
-  colorUpdated(CALL_MODE_BUTTON); 
+  stateChanged = true;
+  colorUpdated(CALL_MODE_BUTTON);
 }

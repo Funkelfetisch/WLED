@@ -26,7 +26,7 @@ var ws, cpick, ranges;
 var cfg = {
 	theme:{base:"dark", bg:{url:""}, alpha:{bg:0.6,tab:0.8}, color:{bg:""}},
 	comp :{colors:{picker: true, rgb: false, quick: true, hex: false},
-          labels:true, pcmbot:false, pid:true, seglen:false, segpwr:false, segexp:true, 
+          labels:true, pcmbot:false, pid:true, seglen:false, segpwr:false, segexp:true,
           css:true, hdays:false, fxdef:true, fxdef2:false} //WLEDMM segexp true as default, fxdef2 added
 };
 var hol = [
@@ -46,24 +46,42 @@ let sbtglChecked = false; //WLEDMM
 let sbchkChecked = false; //WLEDMM
 
 
-// NEBULITE
-var nebuliteIntervals = new Array(255);
-var nebuliteRecordIterator = new Array(255);
+// NEBULITE - Optimized
+var nebuliteAnimationData = {}; // Store all animation data per preset
+var nebuliteVisiblePresets = new Set(); // Track visible canvases
+var nebuliteAnimationFrame = null; // Single RAF for all animations
+var nebuliteObserver = null; // Intersection Observer
 
 // New global variables for rate‐limiting preset image loads
 var presetQueue = [];
-var presetRateLimitDelay = 10; // milliseconds between requests
+var presetQueueProcessing = false;
+var presetRateLimitDelay = 15; // milliseconds between requests
+var presetBatchSize = 3; // Load 3 presets in parallel
 
 // Enqueue a preset ID for loading
 function enqueuePresetImage(preset) {
-  presetQueue.push(preset);
+  if (!presetQueue.includes(preset)) {
+    presetQueue.push(preset);
+  }
 }
 
 function processPresetQueue() {
-    if (presetQueue.length === 0) return;
-    let preset = presetQueue.shift();
-    console.log("Rate‑limited fetch for preset", preset);
-  
+    if (presetQueueProcessing || presetQueue.length === 0) return;
+    presetQueueProcessing = true;
+
+    // Process batch of presets in parallel
+    const batch = presetQueue.splice(0, presetBatchSize);
+    const promises = batch.map(preset => loadPresetImage(preset));
+
+    Promise.allSettled(promises).then(() => {
+        presetQueueProcessing = false;
+        if (presetQueue.length > 0) {
+            setTimeout(processPresetQueue, presetRateLimitDelay);
+        }
+    });
+}
+
+function loadPresetImage(preset) {
     let url;
     if (pJson[preset] && pJson[preset].r) {
         // Use the recorded filename with its cache key from the "r" field
@@ -71,11 +89,10 @@ function processPresetQueue() {
     } else {
         url = (loc ? `http://${locip}` : '.') + `/rec-${preset}.jpg`;
     }
-    
-    fetch(url, {})
+
+    return fetch(url, {})
       .then(res => {
           if (!res.ok) {
-              // If a 404 is returned, trigger saveP to overwrite this preset.
               if (res.status === 404) {
                   throw new Error("404");
               } else {
@@ -86,89 +103,160 @@ function processPresetQueue() {
       })
       .then(blob => {
           nebuliteStartAnimation(preset, blob);
-          // Process next preset normally after short delay.
-          setTimeout(processPresetQueue, presetRateLimitDelay);
       })
       .catch(err => {
           console.error("Error loading preset image " + preset, err);
       });
-    setTimeout(processPresetQueue, presetRateLimitDelay);
 }
 
 function nebuliteStartAnimation(preset, jpgBlob) {
-    // Reset iterator for this preset.
-    nebuliteRecordIterator[preset] = 0;
-  
     createImageBitmap(jpgBlob)
       .then(imageBitmap => {
           // Determine desired dimensions.
           let targetWidth = ledCount; // scale width to match number of LEDs
           let targetHeight = imageBitmap.height; // keep the original height
-  
+
           let offCanvas = document.createElement("canvas");
           offCanvas.width = targetWidth;
           offCanvas.height = targetHeight;
-          let offCtx = offCanvas.getContext('2d');
-  
+          let offCtx = offCanvas.getContext('2d', {willReadFrequently: true});
+
           // Draw the original image scaled to the new width (height unchanged)
           offCtx.drawImage(
               imageBitmap,                      // source image
               0, 0, imageBitmap.width, imageBitmap.height,  // source rectangle
               0, 0, targetWidth, targetHeight   // destination rectangle
           );
-  
+
           let imageData = offCtx.getImageData(0, 0, targetWidth, targetHeight);
           const originalData = imageData.data; // RGBA format
-          
+
           // Convert RGBA data to an RGB-only array.
           let rgbArray = new Uint8Array(targetWidth * targetHeight * 3);
           for (let i = 0, j = 0; i < originalData.length; i += 4, j += 3) {
-              rgbArray[j]     = originalData[i];     
-              rgbArray[j + 1] = originalData[i + 1]; 
-              rgbArray[j + 2] = originalData[i + 2]; 
+              rgbArray[j]     = originalData[i];
+              rgbArray[j + 1] = originalData[i + 1];
+              rgbArray[j + 2] = originalData[i + 2];
           }
-    
-          // Clear any previous interval and start a new one with the generated rgbArray.
-          clearInterval(nebuliteIntervals[preset]);
-		  console.log("Starting animation for preset:", preset);
-		  nebuliteIntervals[preset] = setInterval(function() {
-			  nebuliteAnimate(preset, rgbArray, ledCount);
-		  }, 100);
+
+          // Store animation data and cache canvas context
+          const canvasId = "p" + preset + "canv";
+          const canvas = document.getElementById(canvasId);
+          if (canvas) {
+              nebuliteAnimationData[preset] = {
+                  rgbArray: rgbArray,
+                  ledCount: ledCount,
+                  iterator: 0,
+                  canvas: canvas,
+                  ctx: canvas.getContext('2d', {willReadFrequently: false}),
+                  lastFrameTime: 0
+              };
+
+              // Setup Intersection Observer if not already created
+              nebuliteSetupObserver();
+              nebuliteObserver.observe(canvas);
+
+              console.log("Animation ready for preset:", preset);
+          }
       })
       .catch(function(error) {
           console.error("Error decoding JPEG:", error);
       });
 }
- 
-function nebuliteAnimate(preset, rgbArray, ledCount) {
-    const canvasId = "p" + preset + "canv";
-    const nebuliteCanvas = document.getElementById(canvasId);
-    if (!nebuliteCanvas) {
-        console.error("Canvas not found: " + canvasId);
-        return;
+
+// Setup Intersection Observer to track visible canvases
+function nebuliteSetupObserver() {
+    if (nebuliteObserver) return;
+
+    nebuliteObserver = new IntersectionObserver((entries) => {
+        let needsAnimation = false;
+        entries.forEach(entry => {
+            const preset = entry.target.id.replace('p', '').replace('canv', '');
+            if (entry.isIntersecting) {
+                nebuliteVisiblePresets.add(preset);
+                needsAnimation = true;
+            } else {
+                nebuliteVisiblePresets.delete(preset);
+            }
+        });
+
+        // Start animation loop if we have visible presets and not already animating
+        if (needsAnimation && !nebuliteAnimationFrame) {
+            nebuliteAnimationLoop();
+        }
+    }, {
+        root: null,
+        rootMargin: '50px', // Start animating slightly before entering viewport
+        threshold: 0.01
+    });
+}
+
+// Single animation loop for all visible presets using RAF
+function nebuliteAnimationLoop() {
+    const now = performance.now();
+    const frameDuration = 100; // 100ms = 10fps
+
+    nebuliteVisiblePresets.forEach(preset => {
+        const data = nebuliteAnimationData[preset];
+        if (!data) return;
+
+        // Throttle to ~10fps per preset
+        if (now - data.lastFrameTime < frameDuration) return;
+        data.lastFrameTime = now;
+
+        // Animate this frame
+        let nextEnd = data.iterator + 3 * data.ledCount;
+        if (nextEnd > data.rgbArray.length) {
+            data.iterator = 0;
+            nextEnd = 3 * data.ledCount;
+        }
+
+        let colors = data.rgbArray.subarray(data.iterator, nextEnd);
+        if (colors && colors.length >= 3) {
+            drawFn(data.ctx, colors, data.ledCount);
+        }
+
+        data.iterator = nextEnd;
+    });
+
+    // Continue loop if we still have visible presets
+    if (nebuliteVisiblePresets.size > 0) {
+        nebuliteAnimationFrame = requestAnimationFrame(nebuliteAnimationLoop);
+    } else {
+        nebuliteAnimationFrame = null;
     }
-    const ctx = nebuliteCanvas.getContext('2d');
-    let iterator = nebuliteRecordIterator[preset] || 0;
-  
-    let nextEnd = iterator + 3 * ledCount;
-    if (nextEnd > rgbArray.length) {
-        iterator = 0;
-        nextEnd = 3 * ledCount;
+}
+
+// Cleanup function for removed presets
+function nebuliteCleanupPreset(preset) {
+    if (nebuliteAnimationData[preset]) {
+        const canvas = nebuliteAnimationData[preset].canvas;
+        if (canvas && nebuliteObserver) {
+            nebuliteObserver.unobserve(canvas);
+        }
+        delete nebuliteAnimationData[preset];
     }
-    
-    let colors = rgbArray.slice(iterator, nextEnd);
-    if (!colors || colors.length < 3) {
-        console.error("Invalid color data for preset " + preset);
-        return;
-    }
-    
-    // Draw using the new color data.
-    drawFn(ctx, colors, ledCount);
-    nebuliteRecordIterator[preset] = iterator + 3 * ledCount;
+    nebuliteVisiblePresets.delete(preset);
 }
   // /NEBULITE
 
-function handleVisibilityChange() {if (!d.hidden && new Date () - lastUpdate > 3000) requestJson();}
+function handleVisibilityChange() {
+	if (!d.hidden && new Date () - lastUpdate > 3000) requestJson();
+
+	// NEBULITE: Pause/resume animations when tab visibility changes
+	if (d.hidden) {
+		// Stop animation loop when hidden
+		if (nebuliteAnimationFrame) {
+			cancelAnimationFrame(nebuliteAnimationFrame);
+			nebuliteAnimationFrame = null;
+		}
+	} else {
+		// Resume if we have visible presets
+		if (nebuliteVisiblePresets.size > 0 && !nebuliteAnimationFrame) {
+			nebuliteAnimationLoop();
+		}
+	}
+}
 function sCol(na, col) {d.documentElement.style.setProperty(na, col);}
 function gId(c) {return d.getElementById(c);}
 function gEBCN(c) {return d.getElementsByClassName(c);}
@@ -695,6 +783,11 @@ function populateQL()
 
 function populatePresets(fromls)
 {
+	// NEBULITE: Cleanup old animations before repopulating
+	Object.keys(nebuliteAnimationData).forEach(preset => {
+		nebuliteCleanupPreset(preset);
+	});
+
 	if (fromls) pJson = JSON.parse(localStorage.getItem("wledP"));
 	if (!pJson) {setTimeout(loadPresets,250); return;}
 	delete pJson["0"];
@@ -854,13 +947,13 @@ ${inforow("Average FPS",i.leds.fps)}
 ${inforow("Signal strength",i.wifi.signal +"% ("+ i.wifi.rssi, " dBm)")}
 ${inforow("MAC address",i.mac)}
 ${inforow("Uptime",getRuntimeStr(i.uptime))}
-<!-- WLEDMM begin--> 
+<!-- WLEDMM begin-->
 <tr><td colspan=2><hr style="height:2px;border-width:0;color:SeaGreen;background-color:SeaGreen"></td></tr>
 ${inforow("Filesystem",i.fs.u + "/" + i.fs.t + " kB, " +Math.round(i.fs.u*100/i.fs.t) + "%")}
 ${theap>0?inforow("Heap ☾",((i.totalheap-i.freeheap)/1000).toFixed(0)+"/"+theap.toFixed(0)+" kB",", "+Math.round((i.totalheap-i.freeheap)/(10*theap))+"%"):inforow("Free heap",heap," kB")}  <!--WLEDMM different for 8266-->
-${i.minfreeheap?inforow("Max used heap ☾",((i.totalheap-i.minfreeheap)/1000).toFixed(0)+" kB",", "+Math.round((i.totalheap-i.minfreeheap)/(10*theap))+"%"):""} 
-${i.psram?inforow("PSRAM ☾",((i.tpram-i.psram)/1024).toFixed(0)+"/"+(i.tpram/1024).toFixed(0)+" kB",", "+((i.tpram-i.psram)*100.0/i.tpram).toFixed(1)+"%"):""} 
-${i.psusedram?inforow("Max used PSRAM ☾",((i.tpram-i.psusedram)/1024).toFixed(0)+" kB",", "+((i.tpram-i.psusedram)*100.0/i.tpram).toFixed(1)+"%"):""} 
+${i.minfreeheap?inforow("Max used heap ☾",((i.totalheap-i.minfreeheap)/1000).toFixed(0)+" kB",", "+Math.round((i.totalheap-i.minfreeheap)/(10*theap))+"%"):""}
+${i.psram?inforow("PSRAM ☾",((i.tpram-i.psram)/1024).toFixed(0)+"/"+(i.tpram/1024).toFixed(0)+" kB",", "+((i.tpram-i.psram)*100.0/i.tpram).toFixed(1)+"%"):""}
+${i.psusedram?inforow("Max used PSRAM ☾",((i.tpram-i.psusedram)/1024).toFixed(0)+" kB",", "+((i.tpram-i.psusedram)*100.0/i.tpram).toFixed(1)+"%"):""}
 ${i.freestack?inforow("Free stack ☾",(i.freestack/1000).toFixed(3)," kB"):""} <!--WLEDMM-->
 <tr><td colspan=2><hr style="height:1px;border-width:0;color:SeaGreen;background-color:SeaGreen"></td></tr>
 ${i.tpram?inforow("PSRAM " + (i.psrmode?"("+i.psrmode+" mode) ":"") + " ☾",(i.tpram/1024/1024).toFixed(0)," MB"):inforow("NO PSRAM found.", "")}
@@ -871,7 +964,7 @@ ${inforow("Environment",i.arch + " " + i.core + " (" + i.lwip + ")")}
 ${i.e32code?inforow("Last ESP Restart ☾",i.e32code+" "+i.e32text):""}
 ${i.e32core0code?inforow("Core0 rst reason ☾",i.e32core0code, " "+i.e32core0text):""}
 ${i.e32core1code?inforow("Core1 rst reason ☾",i.e32core1code, " "+i.e32core1text):""}
-<!-- WLEDMM end--> 
+<!-- WLEDMM end-->
 </table>`;
 	gId('kv').innerHTML = cn;
 	//  update all sliders in Info
@@ -1395,7 +1488,7 @@ function populateNodes(i,n)
 				gId(`scale-bri${nodeNr}`).innerText = cfg.light["scale-bri"];
 				gId(`gcc${nodeNr}`).innerText = cfg.light.gc.col  > 1;
 				gId(`fps${nodeNr}`).innerText = cfg.hw.led.fps;
-				
+
 				//if the node has a matrix, show matrix info
 				if (cfg.hw.led.matrix) {
 					gId(`pnl0${nodeNr}`).innerText = showPanel(cfg.hw.led.matrix.panels[0]); //show the first panel
@@ -1406,11 +1499,11 @@ function populateNodes(i,n)
 						let panelIndex = 0; //loop over panels
 						for (let i=0; i<nnodes; i++) { //loop over all nodes found
 							if (panelIndex < cfg.hw.led.matrix.panels.length && n.nodes[i].ip != lastinfo.ip) { //loop over panels of self: assign each panel to a different node
-								
+
 								let panelX = cfg.hw.led.matrix.panels[panelIndex];
-								
+
 								gId(`pnlX${i}`).innerText = showPanel(panelX);
-								
+
 								//store data
 								//nodesData[i] does not exist if not all fetches done
 								if (!nodesData[i]) nodesData[i] = {};
@@ -1446,7 +1539,7 @@ function populateNodes(i,n)
 
 								panelIndex++;
 							}
-							else 
+							else
 								gId(`pnlX${i}`).innerText = "";
 						}
 					}
@@ -1459,7 +1552,7 @@ function populateNodes(i,n)
 		}, function(nodeNr, text) {
 			console.log("json error", nodeNr, ip, n.nodes[nodeNr].name, text);
 			callback(nodeNr); //also callback on error
-		}); 
+		});
 	} //fetchInfoAndCfg
 
 	if (n.nodes) {
@@ -1468,7 +1561,7 @@ function populateNodes(i,n)
 		thisNode.name = i.name;
 		thisNode.ip = i.ip;
 		n.nodes.push(thisNode);
-		
+
 		n.nodes.sort((a,b) => (a.name).localeCompare(b.name)); //alphabetic on name
 		// console.log("populateNodes",i,n);
 
@@ -1771,19 +1864,19 @@ function drawSegmentView() {
 	function post() {
 		for (let p=0; p<gId("segcont").children.length; p++) {
 			if (!initSegmentVars(p)) break;
-			
+
 			if (gId("segcont").children.length>1) { //only show number and name if more than one segment
-				ctx.font = '40px Arial'; 
+				ctx.font = '40px Arial';
 				ctx.fillStyle = "orange";
 				ctx.fillText(p, topLeftX + pw/2*ppL - 10, topLeftY + ph/2*ppL + 10);
 
 				//show name of fx
-				ctx.font = '20px Arial'; 
+				ctx.font = '20px Arial';
 				ctx.fillStyle = "white";
 				var name = eJson.find((o)=>{return o.id==fx}).name;
 				ctx.fillText(name, topLeftX+10, topLeftY + ph*ppL - 10);
 			}
-		}	
+		}
 	}
 
 	//draw the ledmap
@@ -1811,7 +1904,7 @@ function drawSegmentView() {
 			for (let i=0;i<customMappingTable.length;i++) {
 				let mapIndex = customMappingTable[i];
 				if (mapIndex != -1) {
-					ctx.font = parseInt(ppL/3) + 'px Arial'; 
+					ctx.font = parseInt(ppL/3) + 'px Arial';
 					ctx.fillStyle = "white";
 					if (lastinfo.outputs!=null) {
 						var ledcount = 0;
@@ -3185,7 +3278,7 @@ function saveP(i,pl)
 		document.body.style.pointerEvents = 'auto';
 		document.body.style.opacity = 1;
 		pmtLast=0;
-		
+
 		loadPresets();
 		populatePresets();
 		resetPUtil();
@@ -3493,7 +3586,7 @@ function genPresets()
 				if (!defaultString.includes("o2")) defaultString += ',"o2":0'; //Check 2
 				if (!defaultString.includes("o3")) defaultString += ',"o3":0'; //Check 3
 				if (!defaultString.includes("pal")) defaultString += ',"pal":11'; //Temporary for deterministic effects test: Set to 11/Raibow instead of 1/Random smooth palette (if not set different)
-				if (!defaultString.includes("m12") && m.includes("1") && !m.includes("1.5") && !m.includes("12")) 
+				if (!defaultString.includes("m12") && m.includes("1") && !m.includes("1.5") && !m.includes("12"))
 					defaultString += ',"rev":true,"mi":true,"rY":true,"mY":true,"m12":2'; //Arc expansion
 				else {
 					if (!defaultString.includes("rev")) defaultString += ',"rev":false';
